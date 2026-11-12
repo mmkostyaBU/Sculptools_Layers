@@ -2408,6 +2408,121 @@ class SL_CollapseLayers(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class SL_ClearLayers(bpy.types.Operator):
+    """Discard layer data that no longer fits the mesh, so new layers can start.
+
+    The way out of the "Layer data unusable" alert, asked for by a user on
+    2026-11-12: after a remesh the only exit was the Data sub-panel's unlink
+    entry (closed by default) and then Clean Up -- found by chance. The request
+    was to clear AUTOMATICALLY, with a warning first. Not done, for reasons
+    measured or recorded elsewhere in this add-on:
+
+      * nothing can warn BEFORE: a remesh, an applied modifier or an external
+        retopo tool gives Python no hook, and msgbus never delivers for
+        topology (dev_probe_gui_dyntopo_msgbus.py) -- we learn of it only
+        afterwards, from the stamped cage count;
+      * clearing afterwards on our own would delete the layers while Ctrl+Z on
+        the remesh can still bring them back, and the only place to do it from
+        is a handler or draw() -- the undo_post class of mistake, and draw()
+        must stay read-only;
+      * shared data belongs to other objects too.
+
+    So: one button inside the alert, a confirmation that says what is lost,
+    and the same exit as Collapse All (RemoveSculptLayers -- shared data stays
+    with the objects that still use it). The mesh is NOT touched: it keeps the
+    shape it has now. Unlike Collapse All this is allowed while the layers are
+    blocked -- that state is the only one it exists for, and its poll() refuses
+    everywhere else (Collapse All is the answer there)."""
+    bl_idname = "sl.clear_layers"
+    bl_label = "Clear Layers"
+    bl_description = ("Delete the layer data that no longer fits this mesh, so "
+                      "you can start new layers. The mesh keeps its current "
+                      "shape. Undo the topology change instead to keep them")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        active_obj = context.active_object
+        if (active_obj is None or active_obj.type != 'MESH'
+                or layers_utils.get_morph_mask_source(active_obj) is not None):
+            return False
+        if not layers_utils.poll_has_layers(context):
+            return False
+        # execute() leaves and re-enters Sculpt Mode, which fails on a hidden
+        # object (layers_utils.object_hidden) -- the same refusal Link Data has.
+        if layers_utils.object_hidden(active_obj):
+            cls.poll_message_set("The object is hidden - show it to edit layers")
+            return False
+        base_obj = layers_utils.getBaseObject(
+            layers_utils.parent_collection(active_obj))
+        # Only for data that no longer fits. On healthy layers "clear" would be
+        # Collapse All under another name -- or a destructive surprise.
+        if not layers_utils.topology_changed(active_obj, base_obj):
+            cls.poll_message_set("Only when the mesh topology changed - "
+                                 "use Collapse All otherwise")
+            return False
+        return True
+
+    def invoke(self, context, event):
+        # invoke_props_dialog for the reason Collapse All gives: it opens at the
+        # mouse and has a Cancel. No `confirmed` guard either -- F3 and scripts
+        # go straight to execute().
+        active_obj = context.active_object
+        base_obj = layers_utils.getBaseObject(
+            layers_utils.parent_collection(active_obj))
+        others = len(layers_utils.other_data_users(active_obj))
+        if others:
+            self._confirm_lines = ["Only this object is cleared.",
+                                   "%s the layers." % _others_keep(others)]
+        else:
+            n = len(base_obj.sculptLayers) if base_obj is not None else 0
+            self._confirm_lines = ["%d layer%s will be deleted."
+                                   % (n, "" if n == 1 else "s")]
+        linked = len(layers_utils.mesh_group(active_obj)) - 1
+        if linked > 0:
+            self._confirm_lines.append(
+                "Also applies to %d linked duplicate%s."
+                % (linked, "" if linked == 1 else "s"))
+        self._confirm_lines += ["The mesh keeps its current shape.",
+                                "To keep the layers, cancel and undo."]
+        return context.window_manager.invoke_props_dialog(
+            self, width=260, title="Clear Layers?", confirm_text="Clear")
+
+    def draw(self, context):
+        col = self.layout.column(align=True)
+        for line in getattr(self, "_confirm_lines", ()):
+            col.label(text=line)
+
+    def execute(self, context):
+        active_obj = context.active_object
+        context_mode = active_obj.mode
+
+        # No commit and no opacity flush, unlike Collapse All: both would write
+        # into data that no longer fits the mesh -- the very thing the block
+        # exists to stop. Strokes made since the topology change stay on the
+        # mesh, which is kept as it is. (A popup value cannot be waiting here:
+        # sl.set_opacity's poll refuses in this state.)
+        if active_obj.mode != 'OBJECT':
+            layers_utils.boundary_undo_push(context)
+
+        parent_col = layers_utils.parent_collection(active_obj)
+        base_obj = layers_utils.getBaseObject(parent_col)
+
+        # The same mode round trip as Collapse All, whose undo shape is measured.
+        if active_obj.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
+        others = layers_utils.RemoveSculptLayers(context, active_obj, base_obj)
+        bpy.ops.object.mode_set(mode=context_mode, toggle=False)
+
+        if others:
+            self.report({'INFO'}, "Sculptools: Layers cleared this object only; "
+                        "%s the layers." % _others_keep(others))
+        else:
+            self.report({'INFO'}, "Sculptools: Layers cleared the layer data of "
+                        "'%s'; the mesh keeps its shape." % active_obj.name)
+        return {'FINISHED'}
+
+
 class SL_LinkData(bpy.types.Operator):
     bl_idname = "sl.link_data"
     bl_label = "Link Layer Data"
@@ -3243,6 +3358,7 @@ classes = (
     SL_MoveLayer,
     SL_MergeLayer,
     SL_CollapseLayers,
+    SL_ClearLayers,
     SL_LinkData,
     SL_CleanupData,
     SL_DuplicateLayers,

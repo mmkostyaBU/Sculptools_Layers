@@ -315,6 +315,13 @@ class SL_PT_Ii(Panel):
             return
         if not layers_utils.multires_out_of_sync(active_obj, base_obj):
             return
+        # A changed cage trips this predicate too (the base keeps the old point
+        # count), so after a remesh the panel drew TWO red boxes for one cause --
+        # this one's "Vertex counts don't match" well below the specific one and
+        # its Clear Layers button (seen 2026-11-12). The changed-topology box is
+        # the diagnosis; this one stays for a Multires removed or re-levelled.
+        if layers_utils.topology_changed(active_obj, base_obj):
+            return
         box = layout.box()
         box.alert = True
         col = box.column(align=True)
@@ -402,7 +409,9 @@ class SL_PT_Ii(Panel):
         Deliberately NO repair button. Sync Multires was measured unreachable in
         this state -- its poll() keys off multires_out_of_sync(), the predicate
         that is blind to Dyntopo -- and could not work if it were. The two real
-        routes are named in the text."""
+        routes are named in the text, and since 2026-11-12 the second one is a
+        button in the box: Clear Layers (sl.clear_layers), which discards the
+        data and keeps the mesh -- an exit, not a repair."""
         # Every line must fit the sidebar's PIXEL budget for its container: 155
         # px in a box, 131 with an icon (LABEL BUDGET, top of this file). "The
         # mesh topology changed." (152 px) renders whole, "Dyntopo and remeshing
@@ -427,7 +436,13 @@ class SL_PT_Ii(Panel):
             # as a wrong diagnosis rather than a hint. The alert's job is to say
             # WHAT happened and how to get out, not to enumerate every way in.
             col.label(text="Undo to recover layers,")
-            col.label(text="or unlink it in Data.")
+            # "or unlink it in Data." until 2026-11-12: a user found that exit
+            # only by chance (it is two steps inside a closed sub-panel, then
+            # Clean Up) and asked for a way to start over. The button is the
+            # exit, here where the problem is named; it confirms first.
+            col.label(text="or start over:")
+            col.separator(factor=0.5)
+            col.operator("sl.clear_layers", text="Clear Layers", icon='TRASH')
             return True
         return False
 
