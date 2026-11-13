@@ -62,7 +62,7 @@ SCULPT_COLL_NAME = 'LAYERS_DATA'
 SCULPT_COLL_NAME_LEGACY = 'SCULPT_LAYERS'
 
 # Addon version (single source of truth, no circular imports)
-ADDON_VERSION = (1, 0, 0)
+ADDON_VERSION = (1, 1, 0)
 ADDON_VERSION_STR = str(ADDON_VERSION)
 
 
