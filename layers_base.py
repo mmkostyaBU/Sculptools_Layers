@@ -6,6 +6,8 @@
 # Part of "Sculptools: Layers", a fork of the Sculpt Layers add-on by mifth,
 # modified by ProjectArgo since 2026. See CREDITS.md.
 
+import traceback
+
 import bpy
 import numpy as np
 from . import layers_utils
@@ -118,6 +120,13 @@ def _sculpt_brush_type(brush):
 # 2026-10-06, dev_gui_morph_facts.py F1) -- the user's Layer brush would stay
 # armed for good.
 _armed_layer_brush = None
+
+# Name of the object the open Morph session hid, or None. Kept here because
+# the session copy -- which records it too -- can be deleted by hand, and then
+# nothing else says which object to show again (see _morph_watch_timer).
+# Cleared by every normal end of a session, so an object the user hides later
+# is never un-hidden on our account.
+_morph_session_source = None
 
 
 def _brush_by_name_full(name_full):
@@ -263,6 +272,7 @@ def _reshape_multires_to(context, obj, mr, coords):
     (flat float32 numpy array at grid resolution). Object Mode only."""
     tmp_mesh = bpy.data.meshes.new("_TMP_SYNC_RESHAPE")
     tmp_obj = None
+    selection = layers_utils.selected_objects_snapshot(context)
     # try/finally: multires_reshape can raise, and the temp object is linked to
     # the scene collection -- leaking it leaves visible junk in the outliner.
     try:
@@ -283,6 +293,7 @@ def _reshape_multires_to(context, obj, mr, coords):
         if tmp_obj is not None:
             bpy.data.objects.remove(tmp_obj, do_unlink=True)
         bpy.data.meshes.remove(tmp_mesh)
+        layers_utils.reselect_objects(selection)
 
 
 # Global state for tracking mode changes (used by msgbus subscriber)
@@ -353,8 +364,9 @@ def _on_load_post(*args, **kwargs):
     for the rest of the session as soon as the user opens any .blend -- and the
     first rebuild from the stored deltas then discards the un-committed
     strokes."""
-    global _armed_layer_brush
+    global _armed_layer_brush, _morph_session_source
     _seed_previous_mode()
+    _morph_session_source = None
     # It named a brush of the file being replaced; a session saved in the new
     # one carries its own copy of the settings.
     _armed_layer_brush = None
@@ -463,7 +475,9 @@ class SL_ObjectLayers(bpy.types.PropertyGroup):
 class SL_AddLayer(bpy.types.Operator):
     bl_idname = "sl.add_layer"
     bl_label = "Add Layer"
-    bl_description = "Add Layer."
+    bl_description = ("Add an empty layer on top of the stack and make it "
+                      "active. Strokes not saved yet go into the current "
+                      "layer first")
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -574,8 +588,13 @@ class SL_AddLayer(bpy.types.Operator):
 
 class SL_DuplicateLayers(bpy.types.Operator):
     bl_idname = "sl.duplicate_layers"
-    bl_label = "Duplicate Layers"
-    bl_description = "Duplicate Layers."
+    # "Duplicate Data", as the button reads: this label is what F3 search and
+    # the undo history show, and it was "Duplicate Layers" -- one letter away
+    # from Duplicate Layer, which copies a single layer.
+    bl_label = "Duplicate Data"
+    bl_description = ("Copy the layer data, every layer included, and use the "
+                      "copy on the active object. The original stays in the "
+                      "list, unused")
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -630,7 +649,7 @@ class SL_DuplicateLayers(bpy.types.Operator):
 class SL_RemoveLayer(bpy.types.Operator):
     bl_idname = "sl.remove_layer"
     bl_label = "Remove Layer"
-    bl_description = "Remove Layer."
+    bl_description = "Delete the active layer: what it holds leaves the mesh"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -686,12 +705,13 @@ class SL_RemoveLayer(bpy.types.Operator):
                     temp_obj = guard.track(bpy.data.objects.new(
                         active_obj.name + '_TMP_SCULPTLAYER', base_obj.data))
                     context.scene.collection.objects.link(temp_obj)
-                    bpy.ops.object.select_all(action='DESELECT')
-                    temp_obj.select_set(True)
-                    active_obj.select_set(True)
-                    context.view_layer.objects.active = active_obj
-                    bpy.ops.object.multires_reshape(modifier=multires_mod[0].name)
-                    bpy.data.objects.remove(temp_obj, do_unlink=True)
+                    with layers_utils.keep_selection(context):
+                        bpy.ops.object.select_all(action='DESELECT')
+                        temp_obj.select_set(True)
+                        active_obj.select_set(True)
+                        context.view_layer.objects.active = active_obj
+                        bpy.ops.object.multires_reshape(modifier=multires_mod[0].name)
+                        bpy.data.objects.remove(temp_obj, do_unlink=True)
                 else:
                     base_mesh_vers = np.empty(base_verts_len * 3, dtype=np.float32)
                     base_obj.data.vertices.foreach_get('co', base_mesh_vers)
@@ -1086,6 +1106,8 @@ class SL_ChangeVisibility(bpy.types.Operator):
 def _cleanup_morph_objects(context):
     """Remove any lingering Morph copies (an interrupted session), un-hide
     their source objects and give the Layer brush back."""
+    global _morph_session_source
+    _morph_session_source = None
     for o in list(bpy.data.objects):
         if o.get(layers_utils.MORPH_SRC_PROP):
             _disarm_layer_brush(_saved_layer_brush(o))
@@ -1154,6 +1176,8 @@ def _start_morph_session(context, active_obj, base_obj, parent_col, idx):
     context.scene.collection.objects.link(tmp_obj)
 
     # Swap to the copy.
+    global _morph_session_source
+    _morph_session_source = active_obj.name
     active_obj.hide_set(True)
     bpy.ops.object.select_all(action='DESELECT')
     tmp_obj.select_set(True)
@@ -1191,6 +1215,8 @@ def _finish_morph_session(context, tmp_obj, src_obj, rebuild):
     rebuilding its visible mesh from the layer deltas), re-enter Sculpt Mode on
     it, then give the Layer brush and the previous brush back -- in Sculpt Mode,
     where the brush's `direction` can be set (see _set_brush_settings)."""
+    global _morph_session_source
+    _morph_session_source = None
     prev = tmp_obj.get(layers_utils.MORPH_PREV_BRUSH_PROP)
     prev = prev.to_dict() if prev is not None else None
     saved = _saved_layer_brush(tmp_obj)
@@ -1280,11 +1306,20 @@ def _morph_watch_timer():
     went on painting with an unarmed Layer brush, which RAISES the layer
     instead of erasing it. It also undoes a direction flipped by hand (SUBTRACT
     overshoots and brings the layer back inverted). Cheap -- a name lookup and
-    three reads -- and it never touches positions or layer data."""
+    three reads -- and it never touches positions or layer data.
+
+    It is also what closes a session whose copy the user DELETED by hand
+    (Object Mode, X) instead of Apply / Cancel: see
+    _close_orphaned_morph_session."""
+    global _morph_session_source
     try:
         if not any(o.get(layers_utils.MORPH_SRC_PROP) for o in bpy.data.objects):
-            return None
+            return _close_orphaned_morph_session()
         obj = bpy.context.active_object
+        if obj is not None and layers_utils.get_morph_mask_source(obj) is not None:
+            # A session reopened by a redo or a file load: remember its
+            # source again.
+            _morph_session_source = layers_utils.get_morph_mask_source(obj)
         if (obj is not None and obj.mode == 'SCULPT'
                 and layers_utils.get_morph_mask_source(obj) is not None):
             saved = obj.get(layers_utils.MORPH_LAYER_BRUSH_PROP)
@@ -1294,6 +1329,41 @@ def _morph_watch_timer():
     except Exception as e:
         print(f"Sculptools: Layers could not re-arm the Morph Brush: {e}")
     return _MORPH_WATCH_INTERVAL
+
+
+def _close_orphaned_morph_session():
+    """No Morph copy is left. If a session did not end through Apply / Cancel,
+    finish what they would have done that still can be: show the source again
+    and give the Layer brush back. Returns the interval to keep watching at,
+    or None to stop.
+
+    Measured 2026-11-13 with real input events (dev_gui_audit/au_05, 4.5.13
+    and 5.2.4): with the copy deleted by hand the watch simply stopped. The
+    source stayed hidden and the user's Layer brush stayed armed -- persistent
+    on, height 1.0 where it was 0.05, strength 0.5 where it was 1.0 -- and the
+    next ordinary stroke with it moved the surface by 0.47 where Draw moves
+    0.05. A deleted copy is a Cancel: no layer data is involved.
+
+    `direction` cannot be set outside Sculpt Mode (_set_brush_settings); it
+    stays pending and the watch keeps running until it lands."""
+    global _morph_session_source
+    name, _morph_session_source = _morph_session_source, None
+    src = bpy.data.objects.get(name) if name else None
+    if src is not None:
+        try:
+            if src.hide_get():
+                src.hide_set(False)
+                view_layer = bpy.context.view_layer
+                if view_layer.objects.active is None:
+                    # Nothing is active once the copy is gone, and the panel
+                    # needs an object to come back to.
+                    src.select_set(True)
+                    view_layer.objects.active = src
+        except RuntimeError:
+            pass    # not in this view layer: nothing to show here
+    if _armed_layer_brush is not None:
+        _disarm_layer_brush()
+    return _MORPH_WATCH_INTERVAL if _armed_layer_brush is not None else None
 
 
 def _start_morph_watch():
@@ -2288,7 +2358,9 @@ class SL_MirrorLayer(bpy.types.Operator):
 class SL_CollapseLayers(bpy.types.Operator):
     bl_idname = "sl.collapse_layers"
     bl_label = "Collapse All"
-    bl_description = "Collapse all layers."
+    bl_description = ("Keep the mesh as it looks now and remove its layers: "
+                      "visible ones are baked in at their opacity, hidden "
+                      "ones are lost")
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -2583,12 +2655,26 @@ class SL_LinkData(bpy.types.Operator):
             # accepted e.g. a 266-point sphere's data on an 8-point cube in
             # complete silence and every later layer write became a no-op.
             if not layers_utils.data_collection_compatible(active_obj, coll):
-                self.report({'WARNING'},
-                            "Sculptools: Layers cannot link '%s': its layer data "
-                            "has %d points, the mesh %d, so layer edits would "
-                            "not be saved."
-                            % (coll.name, len(base_obj.data.vertices),
-                               len(active_obj.data.vertices)))
+                stamped = base_obj.get(layers_utils.CAGE_VERTS_PROP)
+                if (stamped is not None and layers_utils.find_multires_readonly(
+                        active_obj, require_show_viewport=True) is not None):
+                    # Under a Multires the two counts to compare are the CAGES:
+                    # the data's point count is the grid's, and naming it
+                    # beside the mesh's would read as a mismatch even for data
+                    # that fits.
+                    self.report({'WARNING'},
+                                "Sculptools: Layers cannot link '%s': it was "
+                                "made for a mesh of %d points, this one has "
+                                "%d, so layer edits would not be saved."
+                                % (coll.name, stamped,
+                                   len(active_obj.data.vertices)))
+                else:
+                    self.report({'WARNING'},
+                                "Sculptools: Layers cannot link '%s': its layer data "
+                                "has %d points, the mesh %d, so layer edits would "
+                                "not be saved."
+                                % (coll.name, len(base_obj.data.vertices),
+                                   len(active_obj.data.vertices)))
                 return {'CANCELLED'}
 
         # The object is about to use OTHER data: a queued opacity must land on
@@ -2628,19 +2714,40 @@ class SL_LinkData(bpy.types.Operator):
         # menu is for -- putting compatible layers on another object -- without
         # tying the two together.
         source = coll
+        previous = layers_utils.parent_collection(active_obj)
         if any(o.data != active_obj.data
                for o in layers_utils.data_users(source)):
             coll = layers_utils.copy_layer_data(
                 context, active_obj, layers_utils.getBaseObject(source))
 
-        layers_utils.link_mesh_group(active_obj, coll)
-        # Link Data switches rather than writes, so it never passes through
-        # ensure_own_data() -- but the rebuild below reads the data it lands on,
-        # which may be in an older format. Migrate THAT data (the copy, when
-        # one was made); the source stays as it is for its other users.
-        layers_utils._migrate_on_entry(active_obj)
-        # push_undo=False: the boundary was pushed above.
-        layers_utils.UpdateLayersValue(context, push_undo=False)
+        # The link is only KEPT once the mesh was rebuilt from the new data.
+        # A rebuild that raised used to leave the object on that data anyway --
+        # a copy of it, with its own data orphaned and a traceback as the only
+        # message (measured 2026-11-13, dev_probe_audit_2.py A1; the case found
+        # is refused above now, this is for the one nobody found).
+        # UpdateLayersValue puts keys, modifiers, level and mode back itself.
+        try:
+            layers_utils.link_mesh_group(active_obj, coll)
+            # Link Data switches rather than writes, so it never passes
+            # through ensure_own_data() -- but the rebuild below reads the data
+            # it lands on, which may be in an older format. Migrate THAT data
+            # (the copy, when one was made); the source stays as it is for its
+            # other users.
+            layers_utils._migrate_on_entry(active_obj)
+            # push_undo=False: the boundary was pushed above.
+            layers_utils.UpdateLayersValue(context, push_undo=False)
+        except Exception:
+            print("Sculptools: Layers is putting the previous layer data back "
+                  "after a failed link:")
+            traceback.print_exc()
+            layers_utils.link_mesh_group(active_obj, previous)
+            if coll != source:
+                layers_utils.discard_layer_data(context, coll)
+            self.report({'ERROR'},
+                        "Sculptools: Layers could not link '%s': the mesh "
+                        "could not be rebuilt from it. The previous layer "
+                        "data is back." % source.name)
+            return {'CANCELLED'}
         # Linking re-establishes which cage this data belongs to. The unlink path
         # above has nothing to stamp.
         layers_utils.stamp_cage_verts(active_obj,
@@ -2702,6 +2809,16 @@ class SL_CleanupData(bpy.types.Operator):
                            % (len(doomed) - self._LIST_MAX))
 
     def execute(self, context):
+        # The boundary every deleting operator pushes first. Without it a
+        # Clean Up clicked after a stroke was undone onto the stroke's Sculpt
+        # step, which reloads no collection: measured 2026-11-13 with real
+        # input events (dev_gui_audit/au_07, 4.5 and 5.2), Ctrl+Z 1 changed
+        # nothing and Ctrl+Z 2 brought the data back together with removing
+        # the stroke. There may be no active object at all here.
+        active_obj = context.active_object
+        if active_obj is not None and active_obj.mode != 'OBJECT':
+            layers_utils.boundary_undo_push(context)
+
         unused = layers_utils.get_unused_data_collections(context)
         removed = 0
         for coll in list(unused):
@@ -2724,7 +2841,9 @@ class SL_CleanupData(bpy.types.Operator):
 class SL_SubdivideLayers(bpy.types.Operator):
     bl_idname = "sl.subdivide_layers"
     bl_label = "Subdivide Layers"
-    bl_description = "Subdivide Layers."
+    bl_description = ("Add one subdivision level to the object and to every "
+                      "layer, through a Multires modifier (created if the "
+                      "object has none)")
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -2739,7 +2858,10 @@ class SL_SubdivideLayers(bpy.types.Operator):
         # then runs multires_subdivide / _reshape / _higher_levels_delete once
         # per layer. Any of those raising used to leave every one of those
         # changes behind. See layers_utils.mutation_guard.
-        with layers_utils.mutation_guard(context, active_obj, context_mode) as guard:
+        # keep_selection: the reshape source stays selected across the whole
+        # body, so the user's other selected objects come back at the end.
+        with layers_utils.keep_selection(context), \
+                layers_utils.mutation_guard(context, active_obj, context_mode) as guard:
             return self._execute(context, active_obj, context_mode, guard)
 
     def _execute(self, context, active_obj, context_mode, guard):
@@ -2895,7 +3017,9 @@ class SL_SubdivideLayers(bpy.types.Operator):
 class SL_UnsubdivideLayers(bpy.types.Operator):
     bl_idname = "sl.unsubdivide_layers"
     bl_label = "Unsubdivide Layers"
-    bl_description = "Unsubdivide Layers."
+    bl_description = ("Remove the highest subdivision level from the Multires "
+                      "modifier and from every layer; detail finer than the "
+                      "level below is lost")
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -2919,7 +3043,8 @@ class SL_UnsubdivideLayers(bpy.types.Operator):
         context_mode = active_obj.mode
         # Same exposure as SubD: shape keys, other modifiers, Multires levels and
         # a temp object, plus multires ops in a per-layer loop.
-        with layers_utils.mutation_guard(context, active_obj, context_mode) as guard:
+        with layers_utils.keep_selection(context), \
+                layers_utils.mutation_guard(context, active_obj, context_mode) as guard:
             return self._execute(context, active_obj, context_mode, guard)
 
     def _execute(self, context, active_obj, context_mode, guard):

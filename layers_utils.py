@@ -297,6 +297,20 @@ def copy_layer_data(context, obj, base_obj):
     return new_coll
 
 
+def discard_layer_data(context, coll):
+    """EXECUTE-ONLY. Delete a data collection nobody was left linked to: its
+    base object, that object's mesh, the collection, and the root if this was
+    its last child. For a copy made by copy_layer_data() that turned out not
+    to be needed -- never for data an object still uses."""
+    for ob in list(coll.objects):
+        me = ob.data
+        bpy.data.objects.remove(ob, do_unlink=True)
+        if me is not None and me.users == 0:
+            bpy.data.meshes.remove(me)
+    bpy.data.collections.remove(coll)
+    _remove_root_if_empty(context)
+
+
 def ensure_own_data(context, obj, force=False, writer=None):
     """EXECUTE-ONLY. Before anything writes *obj*'s layer data: if another MESH
     uses that data too, give *obj* and its mesh group a copy of their own.
@@ -329,21 +343,81 @@ def ensure_own_data(context, obj, force=False, writer=None):
     Duplicate Data, Apply Morph, both opacity paths) the migration they used to
     skip. Idempotent: mutation_guard migrating just before costs nothing."""
     _migrate_on_entry(obj)
+    new_coll = None
     coll = parent_collection(obj)
-    if coll is None:
-        return None
-    if not force and not other_data_users(obj):
-        return None
-    base_obj = getBaseObject(coll)
-    if base_obj is None:
-        return None
-    group = mesh_group(obj)
-    new_coll = copy_layer_data(context, obj, base_obj)
-    for o in group:
-        set_parent_collection(o, new_coll)
-    _hand_over_pending(base_obj, getBaseObject(new_coll),
-                       {o.name for o in group}, writer)
+    _adopt_stray_data(context, coll)
+    base_obj = getBaseObject(coll) if coll is not None else None
+    if base_obj is not None and (force or other_data_users(obj)):
+        group = mesh_group(obj)
+        new_coll = copy_layer_data(context, obj, base_obj)
+        for o in group:
+            set_parent_collection(o, new_coll)
+        _hand_over_pending(base_obj, getBaseObject(new_coll),
+                           {o.name for o in group}, writer)
+    # AFTER the split, so only this object's own data is re-stamped: another
+    # mesh still on the old data (a Shift+D copy that kept its Multires) must
+    # go on reading the stamps that describe IT.
+    _heal_applied_multires(obj)
     return new_coll
+
+
+def _adopt_stray_data(context, coll):
+    """EXECUTE-ONLY. Put a data collection back under the layer-data root when
+    it hangs straight under a scene, or under nothing.
+
+    File > Append brings an object's layer data along through the pointer, but
+    not the root it sat under (a parent is no dependency of its child), and
+    Blender links the collection straight into the Scene Collection, NOT
+    excluded -- so the base object is DRAWN, on top of the object (measured
+    2026-11-14 on 5.2.4: the base in `view_layer.objects`, its layer
+    collection's exclude False). The layers work (dev_probe_audit_2.py A6),
+    but the Data menu and Clean Up only walk the root's children, so such data
+    could not be linked to another object and was never offered for clean-up.
+
+    Nothing can do this at the moment of the Append (no handler runs for it,
+    and a depsgraph handler writing data is the undo_post class of mistake),
+    so the first operator on the object does it.
+
+    A collection the user moved under a collection of their OWN is left where
+    they put it: linking it here as well would show it twice."""
+    if coll is None:
+        return
+    root = GetSculptCollection(context, False)
+    if root is not None and coll.name in root.children:
+        return
+    for other in bpy.data.collections:
+        if coll.name in other.children:
+            return
+    root = GetSculptCollection(context, True)
+    root.children.link(coll)
+    for scene in bpy.data.scenes:
+        if coll.name in scene.collection.children:
+            scene.collection.children.unlink(coll)
+    root_lc = context.view_layer.layer_collection.children.get(root.name)
+    if root_lc is not None:
+        child_lc = root_lc.children.get(coll.name)
+        if child_lc is not None:
+            child_lc.exclude = True
+
+
+def _heal_applied_multires(active_obj):
+    """EXECUTE-ONLY. Re-stamp layer data whose Multires was APPLIED.
+
+    topology_changed() already lets such data through (see it for the
+    measurement); this brings the two stamps in line with the mesh, so that a
+    Multires added later is read against the truth -- with the stale cage
+    stamp left in place it would read as a changed topology, where it is the
+    out-of-sync case Sync Multires repairs."""
+    coll = parent_collection(active_obj)
+    base_obj = getBaseObject(coll) if coll is not None else None
+    if base_obj is None or not base_obj.sculptLayers:
+        return
+    stamped = base_obj.get(CAGE_VERTS_PROP)
+    if stamped is None or stamped == len(active_obj.data.vertices):
+        return
+    if fits_as_plain_mesh(active_obj, base_obj):
+        stamp_multires_levels(active_obj, base_obj)
+        stamp_cage_verts(active_obj, base_obj)
 
 
 def _hand_over_pending(old_base, new_base, names, writer):
@@ -573,8 +647,17 @@ def NewBaseObject(context, active_obj, parent_col, multires_mod):
     new_mesh.vertices.add(len(work_mesh.vertices))
 
     # get co from active mesh
-    np_active_verts = np.zeros(len(work_mesh.vertices) * 3, dtype=np.float32)
-    work_mesh.vertices.foreach_get('co', np_active_verts)
+    if multires_mod:
+        np_active_verts = np.zeros(len(work_mesh.vertices) * 3, dtype=np.float32)
+        work_mesh.vertices.foreach_get('co', np_active_verts)
+    else:
+        # The LIVE coordinates, i.e. the reference shape key when there is one:
+        # that is what every capture reads back. This read mesh.vertices, and
+        # where the two differ -- a script that wrote the reference key
+        # directly -- the first commit stored the difference in the layer as
+        # if it were a stroke (measured 2026-11-13, dev_probe_audit_2.py A4:
+        # 0.25 with no stroke at all).
+        np_active_verts = ReadLiveCoords(active_obj, len(work_mesh.vertices))
 
     # set co from active mesh
     new_mesh.vertices.foreach_set('co', np_active_verts)
@@ -886,6 +969,48 @@ def layer_stack_coords(base_obj, exclude_index=None):
     return np_base_verts
 
 
+# ----------------------------------------------------------------------
+# The user's selection across a Multires reshape
+# ----------------------------------------------------------------------
+# `object.multires_reshape` reads its source from the SELECTION, so every
+# reshape here deselects everything and selects the temporary source and the
+# object. The other objects the user had selected stayed deselected afterwards:
+# one click on an eye, with a Multires object active, dropped a multi-object
+# selection (measured 2026-11-13, dev_probe_audit_2.py A7; a plain mesh never
+# touched it). These two put them back.
+#
+# ADDITIVE on purpose: nothing is ever DEselected, so the object comes out
+# selected exactly as it did before -- only the others return.
+
+def selected_objects_snapshot(context):
+    """READ-ONLY. The objects selected in the current view layer."""
+    return [o for o in context.view_layer.objects if o.select_get()]
+
+
+def reselect_objects(objects):
+    """EXECUTE-ONLY. Select again every object of a
+    selected_objects_snapshot() that still exists and can be selected."""
+    for o in objects:
+        try:
+            o.select_set(True)
+        except (ReferenceError, RuntimeError):
+            # Removed meanwhile (a temporary object), or no longer in this
+            # view layer: nothing to put back.
+            pass
+
+
+@contextlib.contextmanager
+def keep_selection(context):
+    """Put the user's selection back when the wrapped block ends, however it
+    ends. For an operator whose temporary reshape source lives across most of
+    its body (SubD, UnSubD)."""
+    selection = selected_objects_snapshot(context)
+    try:
+        yield
+    finally:
+        reselect_objects(selection)
+
+
 # Return can be Points or None
 def UpdateMesh(context, active_obj, multires_mod, do_return_point=None, exclude_index=None):
     parent_col = parent_collection(active_obj)
@@ -899,6 +1024,7 @@ def UpdateMesh(context, active_obj, multires_mod, do_return_point=None, exclude_
         # create a temporary mesh
         tmp_mesh = bpy.data.meshes.new("_TMP_SCULPTLAYER")
         temp_obj = None
+        selection = selected_objects_snapshot(context)
         # try/finally: multires_reshape can raise, and the temp object/mesh
         # would then stay in the scene forever (it is linked to the scene
         # collection, so the user sees it). The callers' mutation_guard cannot
@@ -927,6 +1053,7 @@ def UpdateMesh(context, active_obj, multires_mod, do_return_point=None, exclude_
             bpy.data.meshes.remove(tmp_mesh)  # REMOVE MESH
             temp_obj = None
             tmp_mesh = None
+            reselect_objects(selection)
     else:
         WriteLiveCoords(active_obj, np_base_verts)
 
@@ -1811,11 +1938,11 @@ def UpdateLayersValue(context, push_undo=True):
     # try/finally: a raise inside multires_reshape used to leave the Multires at
     # its top level, the caller's shape keys muted and the object in Object Mode.
     try:
-        for mod in active_obj.modifiers:
-            if mod.type == 'MULTIRES' and mod.total_levels != 0 and mod.show_viewport:
-                multires_mod = (mod, mod.levels)
-                mod.levels = mod.total_levels
-                break
+        # THE Multires, by the one rule GetMultires() uses too (see it).
+        mod = find_multires_readonly(active_obj, require_show_viewport=True)
+        if mod is not None and mod.total_levels != 0:
+            multires_mod = (mod, mod.levels)
+            mod.levels = mod.total_levels
         if multires_mod:
             other_mods = OtherModsOff(active_obj)
 
@@ -1937,15 +2064,19 @@ def ApplyLayerOpacity(np_layer_verts, opacity_val, verts_count, do_divide):
 
 def GetMultires(context, active_obj, is_return_zero_lvl=False):
     multires_mod = None
-    multires_found = None
     other_mods = {}
 
+    # THE Multires is the FIRST one shown in the viewport -- the one Blender
+    # sculpts on, and the one find_multires_readonly() gives every poll and
+    # alert. An object can carry two (measured 2026-11-13,
+    # dev_probe_audit_2.py A8), and this loop used to keep the LAST while
+    # UpdateLayersValue() took the first: operators and opacity changes then
+    # reshaped two different modifiers against one base. A second Multires is
+    # an "other modifier" like any other, switched off around the work.
+    multires_found = find_multires_readonly(active_obj, require_show_viewport=True)
     for mod in active_obj.modifiers:
-        if mod.type == 'MULTIRES' and mod.show_viewport:
-            multires_found = mod
-        else:
-            if mod.show_viewport:
-                other_mods[mod.name] = mod
+        if mod != multires_found and mod.show_viewport:
+            other_mods[mod.name] = mod
 
     if multires_found:
         # switch off other modifiers
@@ -1987,13 +2118,12 @@ def OtherModsOn(multires_mod):
 
 def OtherModsOff(active_obj):
     other_mods = {}
+    # Everything but THE Multires -- a second one included (see GetMultires).
+    multires_found = find_multires_readonly(active_obj, require_show_viewport=True)
     for mod in active_obj.modifiers:
-        if mod.type == 'MULTIRES' and mod.show_viewport:
-            pass
-        else:
-            if mod.show_viewport:
-                other_mods[mod.name] = mod
-                mod.show_viewport = False
+        if mod != multires_found and mod.show_viewport:
+            other_mods[mod.name] = mod
+            mod.show_viewport = False
     return other_mods
 
 
@@ -2572,7 +2702,28 @@ def topology_changed(active_obj, base_obj):
     stamped = base_obj.get(CAGE_VERTS_PROP)
     if stamped is None:
         return False
-    return stamped != len(active_obj.data.vertices)
+    if stamped == len(active_obj.data.vertices):
+        return False
+    # The cage is not the stamped one -- but the data may still fit: an
+    # APPLIED Multires bakes the grid into the mesh. Measured 2026-11-13 on
+    # 4.5.13 and 5.2.4 (dev_probe_audit_2.py A5): cage 98 = base 98, the mesh
+    # equal to the stack to 6e-8, and this still answered True, so the panel
+    # said "Layer data unusable" and offered only Clear Layers for layers that
+    # work as they are. multires_out_of_sync() has always let an applied
+    # Multires through on purpose; the stamp, added later, refused it by
+    # accident.
+    return not fits_as_plain_mesh(active_obj, base_obj)
+
+
+def fits_as_plain_mesh(active_obj, base_obj):
+    """READ-ONLY. True when no Multires level is evaluated on the object and
+    its mesh has exactly the base's point count -- the layer deltas then apply
+    to the mesh vertex for vertex, whatever the stamps say."""
+    if active_obj is None or base_obj is None:
+        return False
+    return (find_multires_readonly(active_obj, require_show_viewport=True,
+                                   min_total_levels=1) is None
+            and len(active_obj.data.vertices) == len(base_obj.data.vertices))
 
 
 def stamp_cage_verts(active_obj, base_obj):
@@ -2682,7 +2833,20 @@ def data_collection_compatible(active_obj, coll):
     base_obj = getBaseObject(coll)
     if base_obj is None or not base_obj.sculptLayers:
         return False
-    return not multires_out_of_sync(active_obj, base_obj)
+    if multires_out_of_sync(active_obj, base_obj):
+        return False
+    # With a Multires evaluated the test above compares LEVELS only, and two
+    # different meshes subdivided the same number of times passed it: measured
+    # 2026-11-13 (dev_probe_audit_2.py A1), a cube's data (98 points) was
+    # accepted on a sphere (4418), multires_reshape then raised at the user and
+    # the sphere was left on a copy of the wrong data. The dataset's stamped
+    # cage says which mesh it was built for; no stamp (an older file) keeps the
+    # old answer.
+    if find_multires_readonly(active_obj, require_show_viewport=True) is not None:
+        stamped = base_obj.get(CAGE_VERTS_PROP)
+        if stamped is not None and stamped != len(active_obj.data.vertices):
+            return False
+    return True
 
 
 def list_data_collections(context):
@@ -2860,6 +3024,10 @@ def _resolve_morph_object(context, active_obj, base_obj, ref_mesh):
     polys_count = len(ref_mesh.polygons)
     name = active_obj.get(MORPH_TARGET_PROP)
     morph_obj = bpy.data.objects.get(name) if name else None
+    if morph_obj is not None and _morph_owned_by_another(morph_obj, active_obj):
+        # Not ours: object.copy() carried the link. Build our own and leave
+        # theirs exactly as it is.
+        morph_obj = None
     if morph_obj is not None and (
             len(morph_obj.data.vertices) != verts_count
             or len(morph_obj.data.polygons) != polys_count):
@@ -2872,7 +3040,24 @@ def _resolve_morph_object(context, active_obj, base_obj, ref_mesh):
     if morph_obj.name not in coll.objects:
         coll.objects.link(morph_obj)
     _ensure_basis(morph_obj)
+    # Keeps the back-link true after the source was renamed.
+    morph_obj[MORPH_SOURCE_PROP] = active_obj.name
     return morph_obj
+
+
+def _morph_owned_by_another(morph_obj, active_obj):
+    """READ-ONLY. True when *morph_obj* is the deliverable of ANOTHER object
+    that still exists and still points at it.
+
+    A Shift+D copy carries `sculptLayers_morph_target`, so its bake used to
+    reuse the original's deliverable and rewrite its keys (measured
+    2026-11-13, dev_probe_audit_2.py A3: the original's key moved by 0.4). The
+    deliverable's own back-link tells the two apart. A back-link naming nobody
+    -- the source was renamed, or deleted -- is not another owner: the
+    deliverable is reused, as it always was."""
+    owner = bpy.data.objects.get(morph_obj.get(MORPH_SOURCE_PROP) or "")
+    return (owner is not None and owner != active_obj
+            and owner.get(MORPH_TARGET_PROP) == morph_obj.name)
 
 
 def hide_baked_source(context, active_obj, morph_obj):
@@ -2925,6 +3110,18 @@ def hide_baked_source(context, active_obj, morph_obj):
     return True
 
 
+# A datablock name holds 63 bytes of UTF-8 (MAX_NAME is 64 with the
+# terminator); Blender cuts a longer one, at a character boundary.
+_KEY_NAME_BYTES = 63
+
+
+def _fit_key_name(name, room=0):
+    """READ-ONLY. *name* as Blender would store it as a shape key's name, with
+    *room* bytes left free for a suffix."""
+    raw = name.encode("utf-8")[:_KEY_NAME_BYTES - room]
+    return raw.decode("utf-8", errors="ignore")
+
+
 def _write_shapekey(morph_obj, name, np_coords):
     """Create or overwrite a shape key by name from a flat (N*3,) coord array."""
     keys = morph_obj.data.shape_keys
@@ -2967,31 +3164,46 @@ def bake_shapekeys(context, active_obj, mode, pose_name, ref_mesh):
         return np_delta
 
     baked = []
+    # Shape keys are addressed by name and layer names are freely editable,
+    # so two layers called the same would collapse into one key (the second
+    # silently overwriting the first). Suffix the repeats, Blender-style.
+    # The deliverable's REFERENCE key counts as taken from the start: a layer
+    # the user named "Basis" used to be written over it, moving the rest shape
+    # every other key is read against (measured 2026-11-13,
+    # dev_probe_audit_2.py A2: the Basis moved by the layer's 0.2).
+    #
+    # The name asked for must also be the name Blender STORES, or the next
+    # bake's lookup misses and adds a key instead of rewriting one (measured
+    # 2026-11-13, dev_probe_audit_2.py A9): a name over 63 bytes is cut, and an
+    # empty one becomes "Key", then "Key.001", one more per bake. So names are
+    # cut here first, the suffix included, and an empty one gets *fallback*.
+    used = set()
+
+    def _unique(name, fallback):
+        name = _fit_key_name(name) or fallback
+        if name not in used:
+            used.add(name)
+            return name
+        i = 1
+        while True:
+            suffix = ".%03d" % i
+            candidate = _fit_key_name(name, len(suffix)) + suffix
+            if candidate not in used:
+                break
+            i += 1
+        used.add(candidate)
+        return candidate
+
     if mode == 'PER_LAYER':
-        # Shape keys are addressed by name and layer names are freely editable,
-        # so two layers called the same would collapse into one key (the second
-        # silently overwriting the first). Suffix the repeats, Blender-style.
-        used = set()
-
-        def _unique(name):
-            if name not in used:
-                used.add(name)
-                return name
-            i = 1
-            while f"{name}.{i:03d}" in used:
-                i += 1
-            candidate = f"{name}.{i:03d}"
-            used.add(candidate)
-            return candidate
-
-        targets = [(_unique(sl_i.name), np_base + _layer_delta(sl_i))
-                   for sl_i in base_obj.sculptLayers if sl_i.visible]
-        if not targets:
+        visible = [sl_i for sl_i in base_obj.sculptLayers if sl_i.visible]
+        if not visible:
             bpy.data.meshes.remove(ref_mesh)
             return None, []
         morph_obj = _resolve_morph_object(context, active_obj, base_obj, ref_mesh)
-        for name, coords in targets:
-            _write_shapekey(morph_obj, name, coords)
+        used.add(morph_obj.data.shape_keys.reference_key.name)
+        for sl_i in visible:
+            name = _unique(sl_i.name, "Layer")
+            _write_shapekey(morph_obj, name, np_base + _layer_delta(sl_i))
             baked.append(name)
     else:  # COMBINED_POSE
         # This branch reproduces the VISIBLE pose, so it honours layer_opacity.
@@ -3007,8 +3219,10 @@ def bake_shapekeys(context, active_obj, mode, pose_name, ref_mesh):
                 np_delta *= sl_i.layer_opacity
             coords += np_delta
         morph_obj = _resolve_morph_object(context, active_obj, base_obj, ref_mesh)
-        _write_shapekey(morph_obj, pose_name, coords)
-        baked.append(pose_name)
+        used.add(morph_obj.data.shape_keys.reference_key.name)
+        name = _unique(pose_name, "Pose")
+        _write_shapekey(morph_obj, name, coords)
+        baked.append(name)
 
     return morph_obj, baked
 
