@@ -2,6 +2,16 @@
 
 All notable changes to **Sculptools: Layers** are listed here, newest first.
 
+## 1.1.1
+
+### Changed
+
+- **Faster layer actions on Multires.** Toggling a layer's visibility, Add
+  Layer, Merge Down, Duplicate Layer, Invert Layer and Mirror Layer save your
+  strokes and do their work in one step instead of two. On a Multires object
+  the eye and most of these buttons respond about 30% faster, and Add Layer
+  about twice as fast. Results and Ctrl+Z are unchanged.
+
 ## 1.1.0
 
 ### Added

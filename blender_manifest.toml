@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "sculptools_layers"
-version = "1.1.0"
+version = "1.1.1"
 name = "Sculptools: Layers"
 tagline = "Layers system for non-destructive sculpting workflow"
 maintainer = "ProjectArgo"
