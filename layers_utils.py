@@ -2249,17 +2249,19 @@ def duplicate_layer_name(base_obj, name):
     return "%s.%03d" % (stem, n)
 
 
-def _auto_save_active_layer(context, log_label, boundary_pushed=False):
-    """Shared implementation for the auto-save helpers.
+def auto_save_target(context, log_label):
+    """EXECUTE-ONLY (it prints). The base object an auto-save of the active
+    layer would commit into, or None when it must be skipped: no active
+    object, a hidden object, a non-Basis shape key, no layer data, no valid
+    active layer. The skips print why, as the auto-saves always have.
 
-    Saves the active layer if it exists -- hidden or at opacity 0 included, which
-    sl.save_layer captures additively. Skips a hidden OBJECT and a non-Basis
-    shape key. Returns True if the save was performed, False otherwise (never
-    raises).
-    *boundary_pushed* is handed to sl.save_layer -- see AutoSaveCurrentLayer."""
+    Shared by _auto_save_active_layer() and by the operators that commit
+    INLINE, inside their own Object Mode pass, instead of calling
+    sl.save_layer (sl.change_visibility since 2026-12-08) -- so the two cannot
+    disagree about when a commit happens."""
     active_obj = context.active_object
     if not active_obj:
-        return False
+        return None
 
     # A hidden object cannot be committed -- sl.save_layer refuses it through
     # layers_blocked_reason(), and calling it anyway only logs a failure. The
@@ -2268,27 +2270,40 @@ def _auto_save_active_layer(context, log_label, boundary_pushed=False):
     # used to raise inside GetMultires and drop the user out of Sculpt Mode.
     if object_hidden(active_obj):
         print(f"Sculptools: Layers skipped the {log_label}: the object is hidden.")
-        return False
+        return None
 
     # Capturing from the wrong shape key would store a bogus delta: bail out
     # instead. The panel shows the same warning so the user isn't left guessing.
     if not basis_key_active(active_obj):
         print(f"Sculptools: Layers skipped the {log_label}: the active shape "
               "key is not the Basis, sculpt strokes land in the active key.")
-        return False
+        return None
 
     parent_col = parent_collection(active_obj)
     if parent_col is None:
-        return False
+        return None
 
     base_obj = getBaseObject(parent_col)
 
     if not base_obj or not base_obj.sculptLayers:
-        return False
+        return None
 
     current_index = base_obj.sculptLayers_index
 
     if current_index < 0 or current_index >= len(base_obj.sculptLayers):
+        return None
+    return base_obj
+
+
+def _auto_save_active_layer(context, log_label, boundary_pushed=False):
+    """Shared implementation for the auto-save helpers.
+
+    Saves the active layer if it exists -- hidden or at opacity 0 included, which
+    sl.save_layer captures additively. Skips a hidden OBJECT and a non-Basis
+    shape key (auto_save_target). Returns True if the save was performed, False
+    otherwise (never raises).
+    *boundary_pushed* is handed to sl.save_layer -- see AutoSaveCurrentLayer."""
+    if auto_save_target(context, log_label) is None:
         return False
 
     # A hidden or zero-opacity active layer is committed too, ADDITIVELY (see

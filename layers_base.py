@@ -524,9 +524,10 @@ class SL_AddLayer(bpy.types.Operator):
         if active_obj.mode != 'OBJECT':
             layers_utils.boundary_undo_push(context)
 
-        # Auto-save current layer before adding a new one (preserves unsaved changes)
-        if context_mode == 'SCULPT':
-            layers_utils.AutoSaveCurrentLayer(context, boundary_pushed=True)
+        # Commit the strokes on the mesh into the current layer before adding
+        # a new one -- INLINE, in this operator's one Object Mode pass (see
+        # _inline_commit_wanted). False for a first layer: no data yet.
+        commit = _inline_commit_wanted(context, context_mode)
 
         if active_obj.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
@@ -545,6 +546,22 @@ class SL_AddLayer(bpy.types.Operator):
         base_obj = layers_utils.getBaseObject(parent_col)
         if base_obj is None:
             base_obj = layers_utils.NewBaseObject(context, active_obj, parent_col, multires_mod)
+
+        # BEFORE the new layer and the index change. rebuild=True: this
+        # operator never rebuilds, and strokes added to a hidden or opacity-0
+        # active layer would otherwise stay on the mesh, for the NEW layer's
+        # first commit to take a second time. A vertex-count mismatch skips
+        # the commit with sl.save_layer's warning and adds the layer anyway,
+        # as before (the polls refuse that state; only an unstamped file can
+        # reach it).
+        if commit:
+            verts_count = (len(multires_mod[2].vertices) if multires_mod
+                           else len(active_obj.data.vertices))
+            if verts_count == len(base_obj.data.vertices):
+                _capture_active_layer(context, active_obj, base_obj,
+                                      multires_mod, verts_count, rebuild=True)
+            else:
+                _report_topology_mismatch(self, verts_count, base_obj)
 
         # AddSculptLayer returns None once every SLayer_<n> attribute slot is
         # taken. The cap pre-check at the top of execute() only runs when the
@@ -750,6 +767,110 @@ class SL_RemoveLayer(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def _capture_active_layer(context, active_obj, base_obj, multires_mod,
+                          verts_count, layer_values=None, additive=None,
+                          rebuild=True):
+    """EXECUTE-ONLY. Commit what the visible mesh holds into the ACTIVE layer.
+
+    The body of sl.save_layer, shared with the operators that commit inside
+    their OWN Object Mode pass instead of calling it (the eye, Add Layer,
+    Merge Down, Duplicate / Invert / Mirror Layer -- _inline_commit_wanted).
+    The caller has already: switched to Object Mode, muted the pose keys
+    (ShapeKeysOff), called GetMultires (Multires at its top level, the other
+    modifiers off) and checked that *verts_count* matches the base object.
+    It restores none of that.
+
+    *layer_values* / *additive* default to what sl.save_layer computes:
+    effective_opacities(base_obj), and "the active layer is hidden or at
+    opacity 0". *rebuild=False* skips the rebuild an additive capture ends
+    with -- only for a caller that rebuilds the mesh itself right after.
+
+    Why the eye no longer calls sl.save_layer (2026-12-08, a user's report of
+    a laggy eye): the operator leaves Sculpt Mode, commits and RE-ENTERS it,
+    and the eye then left it a second time to rebuild. On Multires the mode
+    switches dominate the click (dev_probe_eye_cost.py)."""
+    sl = base_obj.sculptLayers[base_obj.sculptLayers_index]
+    if layer_values is None:
+        layer_values = layers_utils.effective_opacities(base_obj)
+    active_opacity = layer_values[base_obj.sculptLayers_index]
+    if additive is None:
+        additive = (not sl.visible) or active_opacity == 0
+
+    if multires_mod:
+        np_active_verts = np.empty(verts_count * 3, dtype=np.float32)
+        multires_mod[2].vertices.foreach_get('co', np_active_verts)
+    else:
+        np_active_verts = layers_utils.ReadLiveCoords(active_obj, verts_count)
+
+    np_base_verts = np.empty(verts_count * 3, dtype=np.float32)
+    base_obj.data.vertices.foreach_get('co', np_base_verts)
+
+    np_applied_verts = np.subtract(np_active_verts, np_base_verts)
+
+    # One scratch buffer reused for every other layer (foreach_get
+    # overwrites it whole), as in UpdateMesh. Bit-identical to a fresh
+    # array per layer -- dev_test_update_mesh_numpy.py section C.
+    np_sl_i_verts = np.empty(verts_count * 3, dtype=np.float32)
+    for i, sl_i in enumerate(base_obj.sculptLayers):
+        if sl_i.visible and sl_i != sl:
+            base_obj.data.attributes[sl_i.layer_attrib_name].data.foreach_get('vector', np_sl_i_verts)
+
+            opacity_val = layer_values[i]
+            if opacity_val != 1.0:
+                layers_utils.ApplyLayerOpacity(np_sl_i_verts, opacity_val, verts_count, False)
+
+            np.subtract(np_applied_verts, np_sl_i_verts, out=np_applied_verts)
+    np_sl_i_verts = None
+
+    if additive:
+        # Residue of the last rebuild is not a stroke, and an additive
+        # capture would add it again on every commit -- see
+        # layers_utils.HIDDEN_STROKE_TOL for the measurement.
+        strokes = np_applied_verts.reshape(-1, 3)
+        strokes[np.linalg.norm(strokes, axis=1)
+                < layers_utils.HIDDEN_STROKE_TOL] = 0.0
+        if strokes.any():
+            # Divided like a visible capture, so the strokes look the
+            # same once the layer is shown at this opacity; at opacity
+            # 0 there is nothing to divide by, and they are kept as
+            # sculpted.
+            if active_opacity not in (0.0, 1.0):
+                layers_utils.ApplyLayerOpacity(
+                    np_applied_verts, active_opacity, verts_count, True)
+            att = base_obj.data.attributes[sl.layer_attrib_name]
+            np_layer = np.empty(verts_count * 3, dtype=np.float32)
+            att.data.foreach_get('vector', np_layer)
+            np.add(np_layer, np_applied_verts, out=np_layer)
+            att.data.foreach_set('vector', np_layer)
+            # The strokes are still on the mesh while the layer that
+            # now holds them is out of view: rebuild, or the next
+            # commit on another layer would take them a second time.
+            if rebuild:
+                layers_utils.UpdateMesh(context, active_obj, multires_mod, False)
+    else:
+        if active_opacity != 1.0:
+            layers_utils.ApplyLayerOpacity(np_applied_verts, active_opacity, verts_count, True)
+
+        base_obj.data.attributes[sl.layer_attrib_name].data.foreach_set('vector', np_applied_verts)
+
+
+def _inline_commit_wanted(context, context_mode):
+    """EXECUTE-ONLY (auto_save_target prints its skips). True when an
+    operator that commits INLINE should capture the active layer: run from
+    Sculpt Mode, and the same checks every auto-save runs. Call it BEFORE
+    leaving Sculpt Mode, as AutoSaveCurrentLayer was.
+
+    The operators that commit first used to call AutoSaveCurrentLayer, i.e.
+    sl.save_layer, which leaves Sculpt Mode, commits and RE-ENTERS it -- and
+    then left Sculpt Mode a second time for their own work. The eye stopped
+    on 2026-12-08 (a user's report of a laggy eye), and Add Layer, Merge
+    Down, Duplicate / Invert / Mirror Layer followed the same day: they now
+    call _capture_active_layer() inside their own Object Mode pass. Measured
+    in dev_probe_eye_cost.py / dev_probe_commit_ops_cost.py."""
+    return (context_mode == 'SCULPT'
+            and layers_utils.auto_save_target(context, "auto-save") is not None)
+
+
 class SL_SaveLayer(bpy.types.Operator):
     bl_idname = "sl.save_layer"
     bl_label = "Save Layer"
@@ -854,61 +975,8 @@ class SL_SaveLayer(bpy.types.Operator):
                 _report_topology_mismatch(self, verts_count, base_obj)
                 return {'CANCELLED'}
 
-            if multires_mod:
-                np_active_verts = np.empty(verts_count * 3, dtype=np.float32)
-                multires_mod[2].vertices.foreach_get('co', np_active_verts)
-            else:
-                np_active_verts = layers_utils.ReadLiveCoords(active_obj, verts_count)
-
-            np_base_verts = np.empty(verts_count * 3, dtype=np.float32)
-            base_obj.data.vertices.foreach_get('co', np_base_verts)
-
-            np_applied_verts = np.subtract(np_active_verts, np_base_verts)
-
-            # One scratch buffer reused for every other layer (foreach_get
-            # overwrites it whole), as in UpdateMesh. Bit-identical to a fresh
-            # array per layer -- dev_test_update_mesh_numpy.py section C.
-            np_sl_i_verts = np.empty(verts_count * 3, dtype=np.float32)
-            for i, sl_i in enumerate(base_obj.sculptLayers):
-                if sl_i.visible and sl_i != sl:
-                    base_obj.data.attributes[sl_i.layer_attrib_name].data.foreach_get('vector', np_sl_i_verts)
-
-                    opacity_val = layer_values[i]
-                    if opacity_val != 1.0:
-                        layers_utils.ApplyLayerOpacity(np_sl_i_verts, opacity_val, verts_count, False)
-
-                    np.subtract(np_applied_verts, np_sl_i_verts, out=np_applied_verts)
-            np_sl_i_verts = None
-
-            if additive:
-                # Residue of the last rebuild is not a stroke, and an additive
-                # capture would add it again on every commit -- see
-                # layers_utils.HIDDEN_STROKE_TOL for the measurement.
-                strokes = np_applied_verts.reshape(-1, 3)
-                strokes[np.linalg.norm(strokes, axis=1)
-                        < layers_utils.HIDDEN_STROKE_TOL] = 0.0
-                if strokes.any():
-                    # Divided like a visible capture, so the strokes look the
-                    # same once the layer is shown at this opacity; at opacity
-                    # 0 there is nothing to divide by, and they are kept as
-                    # sculpted.
-                    if active_opacity not in (0.0, 1.0):
-                        layers_utils.ApplyLayerOpacity(
-                            np_applied_verts, active_opacity, verts_count, True)
-                    att = base_obj.data.attributes[sl.layer_attrib_name]
-                    np_layer = np.empty(verts_count * 3, dtype=np.float32)
-                    att.data.foreach_get('vector', np_layer)
-                    np.add(np_layer, np_applied_verts, out=np_layer)
-                    att.data.foreach_set('vector', np_layer)
-                    # The strokes are still on the mesh while the layer that
-                    # now holds them is out of view: rebuild, or the next
-                    # commit on another layer would take them a second time.
-                    layers_utils.UpdateMesh(context, active_obj, multires_mod, False)
-            else:
-                if active_opacity != 1.0:
-                    layers_utils.ApplyLayerOpacity(np_applied_verts, active_opacity, verts_count, True)
-
-                base_obj.data.attributes[sl.layer_attrib_name].data.foreach_set('vector', np_applied_verts)
+            _capture_active_layer(context, active_obj, base_obj, multires_mod,
+                                  verts_count, layer_values, additive)
 
             if multires_mod:
                 multires_mod[0].levels = multires_mod[1]
@@ -1021,9 +1089,17 @@ class SL_ChangeVisibility(bpy.types.Operator):
         if active_obj.mode != 'OBJECT':
             layers_utils.boundary_undo_push(context)
 
-        # Auto-save current layer before changing visibility (preserves unsaved changes)
-        if context_mode == 'SCULPT':
-            layers_utils.AutoSaveCurrentLayer(context, boundary_pushed=True)
+        # Commit the strokes on the mesh into the active layer before the
+        # visibility changes -- INLINE, inside this operator's one Object Mode
+        # pass. It used to call sl.save_layer (AutoSaveCurrentLayer), which
+        # leaves Sculpt Mode, commits and re-enters it, after which this
+        # operator left it again to rebuild: two round trips and two Multires
+        # evaluations at the top level per click. Measured 2026-12-08
+        # (dev_probe_eye_cost.py): the round trips were most of the click on
+        # Multires -- reported by a user as a laggy eye. The same checks decide
+        # whether to commit (auto_save_target), and the boundary above is the
+        # one step, as before (sl.save_layer was called with boundary_pushed).
+        commit = _inline_commit_wanted(context, context_mode)
 
         if active_obj.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
@@ -1047,6 +1123,12 @@ class SL_ChangeVisibility(bpy.types.Operator):
             _report_topology_mismatch(self, verts_count, base_obj)
             return {'CANCELLED'}
 
+        # BEFORE the flags change: the capture subtracts the layers the mesh
+        # shows NOW. No rebuild of its own -- UpdateMesh below is the rebuild.
+        if commit:
+            _capture_active_layer(context, active_obj, base_obj, multires_mod,
+                                  verts_count, rebuild=False)
+
         # Isolate is modal: the stored flag is what separates "isolated, then a
         # couple of layers re-enabled by hand" from "nothing isolated, one layer
         # hidden by hand" -- the same visible flags, two different meanings. A
@@ -1069,8 +1151,8 @@ class SL_ChangeVisibility(bpy.types.Operator):
                 # Never leave the active layer hidden: the next strokes would
                 # go into a layer out of view (sl.save_layer captures a hidden
                 # layer additively since 2026-10-05; it used to drop them).
-                # AutoSaveCurrentLayer already ran at the top of this operator,
-                # so the outgoing layer's strokes are safe. Reveal does not need
+                # The commit above already ran, so the outgoing layer's
+                # strokes are safe. Reveal does not need
                 # this -- it leaves nothing hidden.
                 base_obj.sculptLayers_index = self.index
         else:
@@ -1893,10 +1975,6 @@ class SL_MergeLayer(bpy.types.Operator):
         if active_obj.mode != 'OBJECT':
             layers_utils.boundary_undo_push(context)
 
-        # Auto-save current layer before merging (preserves unsaved changes)
-        if context_mode == 'SCULPT':
-            layers_utils.AutoSaveCurrentLayer(context, boundary_pushed=True)
-
         parent_col = layers_utils.parent_collection(active_obj)
         base_obj = layers_utils.getBaseObject(parent_col)
 
@@ -1918,6 +1996,15 @@ class SL_MergeLayer(bpy.types.Operator):
             return {'CANCELLED'}
         sl = base_obj.sculptLayers[index]
         sl_prev = base_obj.sculptLayers[index - 1]
+
+        # Commit the strokes on the mesh into the active layer before the
+        # merge -- INLINE (see _inline_commit_wanted). Decided AFTER the
+        # refusals above, which used to come after the commit (sl.save_layer
+        # ran first): a refused merge now leaves the strokes on the mesh,
+        # uncommitted, like Invert and Mirror -- nothing changes. The polls
+        # refuse those states, so only a script reaches them.
+        commit = sl_prev.visible and sl.visible and _inline_commit_wanted(
+            context, context_mode)
 
         if sl_prev.visible and sl.visible:
             if active_obj.mode != 'OBJECT':
@@ -1942,6 +2029,13 @@ class SL_MergeLayer(bpy.types.Operator):
                 bpy.ops.object.mode_set(mode=context_mode, toggle=False)
                 _report_topology_mismatch(self, verts_count, base_obj)
                 return {'CANCELLED'}
+
+            # BEFORE the active layer's delta is read. No rebuild of its own:
+            # the merge always rebuilds below (two layers at least, since the
+            # bottom one cannot be merged).
+            if commit:
+                _capture_active_layer(context, active_obj, base_obj,
+                                      multires_mod, verts_count, rebuild=False)
 
             if len(base_obj.sculptLayers) > 1:
                 np_sl_verts = np.empty(verts_count * 3, dtype=np.float32)
@@ -2023,9 +2117,10 @@ class SL_DuplicateLayer(bpy.types.Operator):
         if active_obj.mode != 'OBJECT':
             layers_utils.boundary_undo_push(context)
 
-        # Auto-save current layer before duplicating (preserves unsaved changes)
-        if context_mode == 'SCULPT':
-            layers_utils.AutoSaveCurrentLayer(context, boundary_pushed=True)
+        # Commit the strokes on the mesh into the active layer before it is
+        # copied -- INLINE (see _inline_commit_wanted). Its own refusals below
+        # (no layers, a stale index) are ones auto_save_target skips too.
+        commit = _inline_commit_wanted(context, context_mode)
 
         parent_col = layers_utils.parent_collection(active_obj)
         base_obj = layers_utils.getBaseObject(parent_col)
@@ -2072,6 +2167,14 @@ class SL_DuplicateLayer(bpy.types.Operator):
             bpy.ops.object.mode_set(mode=context_mode, toggle=False)
             _report_topology_mismatch(self, verts_count, base_obj)
             return {'CANCELLED'}
+
+        # BEFORE the new layer and the copy of the source's delta. The rebuild
+        # below runs only for a visible source, so a hidden one -- captured
+        # ADDITIVELY -- rebuilds here, or its strokes would stay on the mesh
+        # for the next commit to take a second time.
+        if commit:
+            _capture_active_layer(context, active_obj, base_obj, multires_mod,
+                                  verts_count, rebuild=not src_visible)
 
         new_sl = layers_utils.AddSculptLayer(base_obj)
         if new_sl is None:
@@ -2173,8 +2276,9 @@ class SL_InvertLayer(bpy.types.Operator):
             self.report({'WARNING'}, "Sculptools: Layers needs the active layer visible.")
             return {'CANCELLED'}
 
-        if context_mode == 'SCULPT':
-            layers_utils.AutoSaveCurrentLayer(context, boundary_pushed=True)
+        # Commit INLINE, in this operator's one Object Mode pass (see
+        # _inline_commit_wanted).
+        commit = _inline_commit_wanted(context, context_mode)
 
         if active_obj.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
@@ -2197,6 +2301,11 @@ class SL_InvertLayer(bpy.types.Operator):
             bpy.ops.object.mode_set(mode=context_mode, toggle=False)
             _report_topology_mismatch(self, verts_count, base_obj)
             return {'CANCELLED'}
+
+        # BEFORE the delta is read; the rebuild below is the rebuild.
+        if commit:
+            _capture_active_layer(context, active_obj, base_obj, multires_mod,
+                                  verts_count, rebuild=False)
 
         att = base_obj.data.attributes[sl.layer_attrib_name]
         np_delta = np.empty(verts_count * 3, dtype=np.float32)
@@ -2296,8 +2405,9 @@ class SL_MirrorLayer(bpy.types.Operator):
                 % self.direction[-1])
             return {'CANCELLED'}
 
-        if context_mode == 'SCULPT':
-            layers_utils.AutoSaveCurrentLayer(context, boundary_pushed=True)
+        # Commit INLINE, in this operator's one Object Mode pass (see
+        # _inline_commit_wanted).
+        commit = _inline_commit_wanted(context, context_mode)
 
         if active_obj.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
@@ -2320,6 +2430,11 @@ class SL_MirrorLayer(bpy.types.Operator):
             bpy.ops.object.mode_set(mode=context_mode, toggle=False)
             _report_topology_mismatch(self, verts_count, base_obj)
             return {'CANCELLED'}
+
+        # BEFORE the delta is read; the rebuild below is the rebuild.
+        if commit:
+            _capture_active_layer(context, active_obj, base_obj, multires_mod,
+                                  verts_count, rebuild=False)
 
         n = len(base_obj.data.vertices)
         np_co = np.empty(n * 3, dtype=np.float32)
